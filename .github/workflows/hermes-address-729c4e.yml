@@ -1,0 +1,43 @@
+name: One-time Hermes address verification
+on:
+  push:
+    branches: ['audit/hermes-address-verify-729c4e']
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'EchoEe247/agent-commerce-hub' && github.actor == 'EchoEe247' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Prepare checksum-pinned Keccak library
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 30 https://registry.npmjs.org/@noble/hashes/-/hashes-1.8.0.tgz -o hashes.tgz
+          echo 'e8a765d92c04faaccba8776411c5038cb195f812ee629fce07e1d2e6aec80ea0  hashes.tgz' | sha256sum --check -
+          tar -xzf hashes.tgz
+      - name: Compare derived address locally
+        shell: bash
+        env:
+          SIGNER: ${{ secrets.HERMES_COMMERCE_SPEND_PRIVATE_KEY }}
+        run: |
+          node <<'NODE'
+          const crypto = require('node:crypto');
+          const {spawnSync} = require('node:child_process');
+          const input = process.env.SIGNER || '';
+          delete process.env.SIGNER;
+          if (!/^(?:0x)?[0-9a-fA-F]{64}$/.test(input)) process.exit(2);
+          const key = crypto.createECDH('secp256k1');
+          try { key.setPrivateKey(Buffer.from(input.replace(/^0x/, ''), 'hex')); }
+          catch { process.exit(2); }
+          const pub = key.getPublicKey(null, 'uncompressed').subarray(1);
+          const hash = spawnSync(process.execPath, ['-e',
+            "const {keccak_256} = require('./package/sha3.js');" +
+            "process.stdout.write(Buffer.from(keccak_256(require('node:fs').readFileSync(0))).subarray(12));"
+          ], {input: pub, env: {}, timeout: 5000});
+          if (hash.status !== 0 || hash.stdout.length !== 20) process.exit(2);
+          const target = Buffer.from('2960a4b12a0cf133c738bf8e768411152ef8e5b5', 'hex');
+          const match = crypto.timingSafeEqual(hash.stdout, target);
+          console.log(match ? 'MATCH' : 'NO MATCH');
+          process.exit(match ? 0 : 1);
+          NODE
