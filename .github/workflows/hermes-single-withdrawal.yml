@@ -1,0 +1,117 @@
+name: Single Base withdrawal
+on:
+  workflow_dispatch:
+    inputs:
+      recipient:
+        description: Previously approved checksummed destination (public on execution)
+        type: string
+        required: true
+      confirm:
+        description: Send exactly 2.37 USDC on Base once
+        type: boolean
+        default: false
+        required: true
+permissions: {}
+concurrency:
+  group: hermes-base-single-withdrawal
+  cancel-in-progress: false
+jobs:
+  withdraw:
+    if: >-
+      github.repository == 'EchoEe247/agent-commerce-hub' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'EchoEe247' &&
+      github.triggering_actor == 'EchoEe247' &&
+      github.run_attempt == '1' && inputs.confirm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify pinned ethers bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 30 https://cdn.jsdelivr.net/npm/ethers@6.16.0/dist/ethers.umd.min.js -o ethers.cjs
+          echo '9a85a5aa81305f85e6546452fd2093a8a68932bed3cec4f6491e4d031a90bc95  ethers.cjs' | sha256sum --check -
+      - name: Check both providers and send at most once
+        shell: bash
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+          SIGNER: ${{ secrets.HERMES_COMMERCE_SPEND_PRIVATE_KEY }}
+        run: |
+          node <<'NODE'
+          const e = require('./ethers.cjs');
+          const { createHash } = require('node:crypto');
+          const sender = '0x2960a4b12a0cf133c738bf8e768411152ef8e5b5';
+          const token = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+          const amount = 2370000n;
+          const receiptTimeout = 90000;
+          const endpoints = ['https://mainnet.base.org', 'https://base-rpc.publicnode.com'];
+          function check(ok) { if (!ok) throw Error(); }
+          async function rpc(url, method, params) {
+            const response = await fetch(url, {
+              method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+              headers: {'Content-Type':'application/json'},
+              body: JSON.stringify({jsonrpc:'2.0', id:1, method, params})
+            });
+            check(response.ok);
+            const data = await response.json();
+            check(!data.error && data.result !== undefined);
+            return data.result;
+          }
+          async function run() {
+            const recipient = e.getAddress(process.env.RECIPIENT);
+            check(createHash('sha256').update(recipient).digest('hex') ===
+              '6319d3cb28edc3d8a5ce2b9a89a7412881929bc8f522dc693d530eecb1fd5252');
+            const abi = new e.Interface(['function transfer(address,uint256) returns (bool)',
+              'function balanceOf(address) view returns (uint256)',
+              'event Transfer(address indexed from,address indexed to,uint256 value)']);
+            const data = abi.encodeFunctionData('transfer',[recipient,amount]);
+            const call = {from:sender,to:token,data};
+            const tx = {chainId:8453, type:2, nonce:0, gasLimit:80000n, maxFeePerGas:12000000n,
+              maxPriorityFeePerGas:1000000n, to:token, value:0n, data};
+            const oracle = new e.Interface(['function getL1FeeUpperBound(uint256) view returns (uint256)']);
+            const feeCall = {to:'0x420000000000000000000000000000000000000F',
+              data:oracle.encodeFunctionData('getL1FeeUpperBound',[200])};
+            for (const url of endpoints) {
+              const read = (method,...params) => rpc(url,'eth_'+method,params);
+              check(await read('chainId') === '0x2105');
+              check(await read('getCode',sender,'latest') === '0x');
+              for (const tag of ['latest','pending'])
+                check(await read('getTransactionCount',sender,tag) === '0x0');
+              check(BigInt(await read('call',{to:token,data:abi.encodeFunctionData('balanceOf',[sender])},'latest')) === amount);
+              check(await read('call',call,'latest') === e.toBeHex(1,32));
+              check(BigInt(await read('estimateGas',call)) <= tx.gasLimit);
+              check(BigInt(await read('gasPrice')) <= tx.maxFeePerGas);
+              const l1 = BigInt(await read('call',feeCall,'latest'));
+              check(l1 > 0n && l1 <= 400000000000n);
+              const balance = BigInt(await read('getBalance',sender,'latest'));
+              if (balance < 1500000000000n) { console.log('Insufficient Base ETH'); throw Error(); }
+            }
+            const key = process.env.SIGNER;
+            delete process.env.SIGNER;
+            check(/^(0x)?[0-9a-fA-F]{64}$/.test(key));
+            const wallet = new e.Wallet(key);
+            check(wallet.address.toLowerCase() === sender);
+            const raw = await wallet.signTransaction(tx);
+            const parsed = e.Transaction.from(raw);
+            check(parsed.from.toLowerCase() === sender && parsed.unsignedSerialized === e.Transaction.from(tx).unsignedSerialized);
+            const hash = e.keccak256(raw);
+            console.log('Check this transaction hash before any further action:',hash);
+            check(await rpc(endpoints[0],'eth_sendRawTransaction',[raw]) === hash);
+            const deadline = Date.now()+receiptTimeout;
+            while (Date.now()<deadline) {
+              const receipt = await rpc(endpoints[1],'eth_getTransactionReceipt',[hash]);
+              if (receipt) {
+                check(receipt.status === '0x1' && receipt.transactionHash === hash);
+                const topics = abi.encodeFilterTopics('Transfer',[sender,recipient]);
+                check(receipt.logs.some(log => log.address.toLowerCase() === token &&
+                  JSON.stringify(log.topics) === JSON.stringify(topics) && log.data === e.toBeHex(amount,32)));
+                console.log('Confirmed exact USDC transfer on Base');
+                return;
+              }
+              await new Promise(resolve=>setTimeout(resolve,3000));
+            }
+            throw Error();
+          }
+          run().catch(()=>{ console.error('Stopped. Reconcile any printed hash before further action.'); process.exitCode=1; });
+          NODE

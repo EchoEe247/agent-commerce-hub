@@ -9,11 +9,11 @@ import os from "node:os";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BUYER = path.resolve(__dirname, "../scripts/agent402-production-buyer.mjs");
 
-function runBuyer(env) {
+function runBuyer(env, args = []) {
   return new Promise((resolve) => {
     execFile(
       process.execPath,
-      [BUYER],
+      [...args, BUYER],
       { env: { ...process.env, ...env }, timeout: 20000 },
       (error, stdout, stderr) => {
         resolve({
@@ -40,19 +40,61 @@ test("public Actions production purchase is refused before any payment", async (
   assert.doesNotMatch(result.stdout + result.stderr, /SETTLED|PRIVATE_RESULT_PATH|SIGN_OK/);
 });
 
+// Exercise the real buyer and quote validator with a known price. Only the
+// subprocess fetching this unsigned quote gets the test transport.
+function quoteImport(amount) {
+  const source = `
+    globalThis.fetch = async (url, init) => {
+      if (url !== "https://agent402.tools/api/demand-radar?sort=count&limit=25&minCount=1" ||
+          init.method !== "GET" || init.redirect !== "error") throw Error("unexpected request");
+      const quote = {
+        x402Version: 2, resource: { url },
+        accepts: [{ scheme: "exact", network: "eip155:8453",
+          asset: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+          payTo: "0xaBF4FAbd7c416fB67202E5f9002389Fc75e2a9D0",
+          amount: "${amount}", maxTimeoutSeconds: 60 }]
+      };
+      return new Response("", { status: 402, headers: {
+        "payment-required": Buffer.from(JSON.stringify(quote)).toString("base64")
+      }});
+    };
+  `;
+  return "data:text/javascript;base64," + Buffer.from(source).toString("base64");
+}
+
+const localDryRun = {
+  GITHUB_ACTIONS: "",
+  MODE: "dry-run",
+  ENDPOINT_ID: "demand-radar",
+  PURCHASE_ID: "local-dryrun-test",
+  HERMES_COMMERCE_SPEND_PRIVATE_KEY: "",
+};
+
 test("local execution capability is preserved (dry-run path functions)", async () => {
-  // Locally (no GITHUB_ACTIONS) the buyer must NOT hit the Actions guard and
-  // should proceed through quote validation into the dry-run path without
-  // creating a signature or moving funds.
-  const result = await runBuyer({
-    GITHUB_ACTIONS: "",
-    MODE: "dry-run",
-    ENDPOINT_ID: "demand-radar",
-    PURCHASE_ID: "local-dryrun-test",
-  });
-  assert.doesNotMatch(result.stdout + result.stderr, /PUBLIC_ACTIONS_PURCHASE_DISABLED/);
+  const result = await runBuyer(localDryRun, ["--import", quoteImport(5000)]);
+  assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, /DRY_RUN_OK/);
-  assert.doesNotMatch(result.stdout, /SIGN_OK|PURCHASE_SETTLED/);
+  assert.doesNotMatch(result.stdout + result.stderr, /SIGN_OK|PURCHASE_SETTLED/);
+});
+
+test("local dry-run rejects an over-ceiling quote before signing", async () => {
+  const result = await runBuyer(localDryRun, ["--import", quoteImport(50000)]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /^BUYER_ERROR quote rejected: above endpoint price ceiling\s*$/m);
+  assert.doesNotMatch(result.stdout + result.stderr, /DRY_RUN_OK|SIGN_OK|PURCHASE_SETTLED/);
+});
+
+test("live demand-radar dry-run validates the quote or enforces the endpoint ceiling", async () => {
+  const result = await runBuyer(localDryRun);
+  assert.equal(result.killed, false);
+  assert.doesNotMatch(result.stdout + result.stderr, /PUBLIC_ACTIONS_PURCHASE_DISABLED|SIGN_OK|PURCHASE_SETTLED/);
+  if (result.code === 0) {
+    assert.match(result.stdout, /DRY_RUN_OK/);
+  } else {
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^BUYER_ERROR quote rejected: above endpoint price ceiling\s*$/m);
+    assert.doesNotMatch(result.stdout, /DRY_RUN_OK/);
+  }
 });
 
 test("no purchased result content is written to stdout/stderr on the Actions refusal path", async () => {
